@@ -6,13 +6,17 @@ __pycache__/
 *.py[cod]
 *.so
 
-# --- Entornos y secretos ---
+# --- Entornos y secretos (pero versionar la plantilla .env.example) ---
 .env
 .env.*
+!.env.example
 *.local
 
 # --- macOS ---
 .DS_Store
+
+# --- Datos locales en runtime (cola SQLite de depósitos) ---
+data/
 
 # --- Capturas de prueba generadas en runtime ---
 tests/photos/
