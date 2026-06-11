@@ -1,0 +1,23 @@
+# --- Entorno virtual de Python (reconstruir con: python3 -m venv rvm && pip install -r requirements.txt) ---
+rvm/
+
+# --- Cache / bytecode de Python ---
+__pycache__/
+*.py[cod]
+*.so
+
+# --- Entornos y secretos ---
+.env
+.env.*
+*.local
+
+# --- macOS ---
+.DS_Store
+
+# --- Capturas de prueba generadas en runtime ---
+tests/photos/
+
+# --- Artefactos generados al convertir modelos (se regeneran desde best.pt) ---
+models/model_out/
+models/rpk_output/
+models/plastic_bottle.rpk/
