@@ -6,6 +6,8 @@ import threading
 import queue
 from enum import Enum, auto
 
+from src import config
+from src.backend_client import BackendClient
 from src.bottle_detector import IMX500BottleDetector
 from src.conveyor_serial import ArduinoSerial
 from src.qr_reader import QRReaderUSB
@@ -44,19 +46,6 @@ class State(Enum):
     VERIFY_EXIT     = auto()
     ERROR           = auto()
     REJECT_BOTTLE   = auto()
-
-
-# --------------------------------------------------
-# QR Validation
-# --------------------------------------------------
-
-def validate_qr_sequence(qr_data):
-    if not qr_data:
-        return False, "Empty QR"
-    if "-" in qr_data and len(qr_data) > 5:
-        username, unique_id = qr_data.split("-", 1)
-        return True, f"User={username}, ID={unique_id}"
-    return False, "Invalid Format"
 
 
 # --------------------------------------------------
@@ -136,6 +125,17 @@ def main():
         raise RuntimeError("QR Reader failed")
 
     # ---------------------------------------------
+    # Backend (validación de usuarios + cola de depósitos)
+    # ---------------------------------------------
+
+    backend = BackendClient(
+        config.BACKEND_URL,
+        config.RVM_ID,
+        db_path=config.DEPOSITS_DB,
+    )
+    backend.start()
+
+    # ---------------------------------------------
     # Weight Thread
     # ---------------------------------------------
 
@@ -160,7 +160,7 @@ def main():
 
     state           = State.WAIT_FOR_QR
     state_start_time = time.time()
-    current_qr      = None
+    current_user_id = None
 
     shared.set_state(state.name)
 
@@ -175,6 +175,7 @@ def main():
             # Keep UI sensor readings fresh on every tick
             bottle_detected, confidence = camera_sees_bottle(detector)
             shared.set_sensor(confidence, arduino.current_weight, bottle_detected)
+            shared.set_backend_status(backend.is_online(), backend.pending_count())
             CONVEYOR_TIMEOUT = 15
 
             # ==================================================
@@ -190,18 +191,23 @@ def main():
                     continue
 
                 print(f"\n📱 QR SCANNED: {qr_code}")
-                valid, message = validate_qr_sequence(qr_code)
+                result = backend.validate_user(qr_code)
 
-                if not valid:
-                    print(f"❌ {message}")
+                if not result["ok"]:
+                    reasons = {
+                        "invalid_format": "QR inválido (no es un UUID)",
+                        "not_found":      "Usuario no encontrado",
+                        "inactive":       "Usuario inactivo",
+                    }
+                    print(f"❌ {reasons.get(result['reason'], result['reason'])}")
                     continue
 
-                print(f"✅ {message}")
-                current_qr = qr_code
+                if result["offline"]:
+                    print("⚠️ Sin conexión — modo degradado (UUID válido aceptado)")
 
-                # Extract just the username part for the UI
-                username = qr_code.split("-")[0]
-                shared.set_user(username)
+                print(f"✅ Usuario: {result['first_name']}")
+                current_user_id = result["user_id"]
+                shared.set_user(result["first_name"])
 
                 state = State.WAIT_FOR_BOTTLE
                 state_start_time = time.time()
@@ -286,9 +292,10 @@ def main():
                 if not bottle_detected:
                     reader.clear_queue()
                     print("✅ Bottle successfully stored")
+                    backend.enqueue_deposit(current_user_id, bottle_count=1)
                     shared.set_state("SUCCESS")
                     time.sleep(1.5)          # show SUCCESS briefly
-                    current_qr = None
+                    current_user_id = None
                     shared.set_user(None)
                     state = State.WAIT_FOR_QR
                     shared.set_state(state.name)
@@ -315,7 +322,7 @@ def main():
                 ) or (time.time() - state_start_time > REJECT_DELAY):
                     arduino.last_event = None
                     reader.clear_queue()
-                    current_qr = None
+                    current_user_id = None
                     shared.set_user(None)
                     state = State.WAIT_FOR_QR
                     state_start_time = time.time()
@@ -329,7 +336,7 @@ def main():
             elif state == State.ERROR:
 
                 if time.time() - state_start_time > ERROR_DELAY:
-                    current_qr = None
+                    current_user_id = None
                     shared.set_user(None)
                     state = State.WAIT_FOR_QR
                     shared.set_state(state.name)
@@ -348,6 +355,10 @@ def main():
 
         ui.stop()
 
+        try:
+            backend.stop()
+        except Exception:
+            pass
         try:
             reader.stop()
         except Exception:

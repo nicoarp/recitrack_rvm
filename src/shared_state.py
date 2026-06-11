@@ -28,6 +28,10 @@ class SharedState:
         # Last event string for display
         self._last_event = None
 
+        # Backend connection status
+        self._backend_online = False
+        self._pending_deposits = 0
+
     # --------------------------------------------------
     # Writers (called by state machine thread)
     # --------------------------------------------------
@@ -51,6 +55,11 @@ class SharedState:
         with self._lock:
             self._last_event = event
 
+    def set_backend_status(self, online: bool, pending: int):
+        with self._lock:
+            self._backend_online = online
+            self._pending_deposits = pending
+
     # --------------------------------------------------
     # Readers (called by UI thread)
     # --------------------------------------------------
@@ -66,4 +75,6 @@ class SharedState:
                 "weight": self._weight,
                 "bottle_detected": self._bottle_detected,
                 "last_event": self._last_event,
+                "backend_online": self._backend_online,
+                "pending_deposits": self._pending_deposits,
             }

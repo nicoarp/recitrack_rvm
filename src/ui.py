@@ -292,7 +292,7 @@ class PygameUI:
                      (18, HEADER_H // 2), size="label",
                      color=ACCENT, anchor="midleft", bold=True)
 
-        user_str = user.split("-")[0].upper() if user else "—"
+        user_str = user.upper() if user else "—"
         _render_text(panel_surf, fonts, user_str,
                      (pw - 18, HEADER_H // 2), size="label",
                      color=WHITE, anchor="topright")
@@ -392,6 +392,20 @@ class PygameUI:
                      f"{weight:.3f} kg",
                      (pw // 2, sensor_y + 20), size="big",
                      color=wt_col, bold=True)
+
+        # ── Backend connection indicator ─────────────
+        online  = snap.get("backend_online", False)
+        pending = snap.get("pending_deposits", 0)
+
+        net_col = (34, 197, 94) if online else (239, 68, 68)
+        net_txt = "ONLINE" if online else "OFFLINE"
+        if pending > 0:
+            net_txt += f"  ({pending} pendiente{'s' if pending != 1 else ''})"
+
+        net_y = ph - 30
+        pygame.draw.circle(panel_surf, net_col, (24, net_y + 7), 5)
+        _render_text(panel_surf, fonts, net_txt,
+                     (38, net_y), size="tiny", color=net_col)
 
         # ── Bottom accent bar ────────────────────────
         pygame.draw.rect(panel_surf, col,
