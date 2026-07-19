@@ -44,6 +44,7 @@ ACCENT      = (56,  189, 248)    # sky blue
 
 # State colours
 COL = {
+    "WELCOME":          (56,  189, 248),   # sky blue — pantalla de reposo
     "WAIT_FOR_QR":      (90,  100, 125),   # grey
     "WAIT_FOR_BOTTLE":  (251, 191,  36),   # amber
     "MOVE_CONVEYOR":    (56,  189, 248),   # sky blue
@@ -51,29 +52,49 @@ COL = {
     "ERROR":            (239,  68,  68),   # red
     "SUCCESS":          (34,  197,  94),   # green
     "REJECT_BOTTLE":    (251, 100,  36),   # deep orange — liquid detected
+    "SESSION_END":      (34,  197,  94),   # green — resumen de la sesión
 }
 
 HINTS = {
-    "WAIT_FOR_QR":     "Escanea tu código QR\npara comenzar",
+    "WELCOME":         "Toca el botón\npara comenzar",
+    "WAIT_FOR_QR":     "Escanea tu código QR\ncon la cámara",
     "WAIT_FOR_BOTTLE": "Coloca la botella\nen la cinta",
     "MOVE_CONVEYOR":   "Transportando\nla botella...",
     "VERIFY_EXIT":     "Verificando\nposición...",
     "ERROR":           "Retira el objeto\ny vuelve a intentar",
-    "SUCCESS":        "¡Botella almacenada\nexitosamente!",
+    "SUCCESS":         "¡Botella almacenada!\nPuedes seguir depositando",
     "REJECT_BOTTLE":   "Botella con líquido\ndetectado. Retírela.",
+    "SESSION_END":     "¡Gracias!\nDepósito registrado",
 }
 
 LABELS = {
+    "WELCOME":         "BIENVENIDO",
     "WAIT_FOR_QR":     "ESCANEAR CÓDIGO QR",
-    "WAIT_FOR_BOTTLE": "ESPERANDO BOTELLA",
+    "WAIT_FOR_BOTTLE": "SESIÓN ACTIVA",
     "MOVE_CONVEYOR":   "MOVIENDO CINTA",
     "VERIFY_EXIT":     "VERIFICANDO SALIDA",
     "ERROR":           "ERROR",
     "SUCCESS":         "ÉXITO",
     "REJECT_BOTTLE":   "BOTELLA RECHAZADA",
+    "SESSION_END":     "SESIÓN FINALIZADA",
 }
 
-BOTTLE_TIMEOUT = 10   # keep in sync with main.py
+SESSION_TIMEOUT = 30   # keep in sync with main.py
+
+# --------------------------------------------------
+# Botón táctil (Touch Display 2) — coordenadas de PANTALLA.
+# Un solo rect compartido; qué botón está activo depende del estado.
+# --------------------------------------------------
+
+BTN_RECT = pygame.Rect(PANEL_X + 40, 440, PANEL_W - 80, 90)
+
+# estado → (evento hacia la máquina de estados, texto, color)
+BUTTONS = {
+    "WELCOME":         ("start_session",  "INICIAR SESIÓN",     ACCENT),
+    "WAIT_FOR_BOTTLE": ("finish_session", "FINALIZAR DEPÓSITO", (34, 197, 94)),
+}
+
+TOUCH_DEBOUNCE = 0.3   # FINGERDOWN y MOUSEBUTTONDOWN llegan duplicados
 
 
 # --------------------------------------------------
@@ -143,6 +164,10 @@ class PygameUI:
         self._last_state = None
         self._state_change_t = 0.0
 
+        # Touch
+        self._last_touch_t = 0.0
+        self._btn_flash_t = 0.0
+
     def start(self):
         self._thread = threading.Thread(
             target=self._run,
@@ -188,6 +213,10 @@ class PygameUI:
                     if event.key == pygame.K_ESCAPE:
                         self._stop.set()
 
+                # Touch: el Touch Display 2 emite FINGERDOWN (SDL2,
+                # coords normalizadas 0..1) y además el mouse emulado
+                self._handle_touch(event)
+
             snap = self.shared_state.snapshot()
             now  = time.time()
 
@@ -218,6 +247,30 @@ class PygameUI:
             frame_count += 1
 
         pygame.quit()
+
+    # --------------------------------------------------
+    # Touch handling
+    # --------------------------------------------------
+
+    def _handle_touch(self, event):
+        if event.type == pygame.MOUSEBUTTONDOWN:
+            pos = event.pos
+        elif event.type == pygame.FINGERDOWN:
+            pos = (int(event.x * SCREEN_W), int(event.y * SCREEN_H))
+        else:
+            return
+
+        now = time.time()
+        if now - self._last_touch_t < TOUCH_DEBOUNCE:
+            return
+
+        state = self.shared_state.snapshot()["state_name"]
+        button = BUTTONS.get(state)
+
+        if button and BTN_RECT.collidepoint(pos):
+            self._last_touch_t = now
+            self._btn_flash_t = now
+            self.shared_state.push_ui_event(button[0])
 
     # --------------------------------------------------
     # Camera panel
@@ -343,14 +396,21 @@ class PygameUI:
                          "extremo de salida.",
                          (18, reject_y + 126), size="small", color=DIM)
 
-        # ── Timeout progress bar (WAIT_FOR_BOTTLE) ───
+        # ── Sesión: contador de botellas + barra de timeout ───
         if state == "WAIT_FOR_BOTTLE":
-            bar_y = hint_y + 110
+            sess = snap.get("session_bottles", 0)
+
+            _render_text(panel_surf, fonts, "BOTELLAS EN ESTA SESIÓN",
+                         (18, hint_y + 84), size="tiny", color=DIM)
+            _render_text(panel_surf, fonts, f"{sess}",
+                         (18, hint_y + 102), size="big",
+                         color=col if sess > 0 else DIM, bold=True)
+            bar_y = hint_y + 190
             bar_w = pw - 36
             bar_h = 10
             bar_x = 18
-            progress  = min(elapsed / BOTTLE_TIMEOUT, 1.0)
-            remaining = max(BOTTLE_TIMEOUT - elapsed, 0)
+            progress  = min(elapsed / SESSION_TIMEOUT, 1.0)
+            remaining = max(SESSION_TIMEOUT - elapsed, 0)
 
             # Track
             _draw_rounded_rect(panel_surf, DIVIDER,
@@ -367,6 +427,16 @@ class PygameUI:
                          (bar_x + bar_w + 8,
                           bar_y - 1),
                          size="small", color=DIM)
+
+        # ── SESSION_END: resumen del depósito ─────────
+        if state == "SESSION_END":
+            sess = snap.get("session_bottles", 0)
+            _render_text(panel_surf, fonts, "TOTAL DEPOSITADO",
+                         (18, hint_y + 84), size="tiny", color=DIM)
+            _render_text(panel_surf, fonts,
+                         f"{sess} botella{'s' if sess != 1 else ''}",
+                         (18, hint_y + 102), size="big",
+                         color=col, bold=True)
 
         # ── Sensor readings ──────────────────────────
         sensor_y = ph - 150
@@ -392,6 +462,21 @@ class PygameUI:
                      f"{weight:.3f} kg",
                      (pw // 2, sensor_y + 20), size="big",
                      color=wt_col, bold=True)
+
+        # ── Botón táctil del estado actual ───────────
+        button = BUTTONS.get(state)
+        if button:
+            _, btn_label, btn_col = button
+            local = pygame.Rect(BTN_RECT.x - PANEL_X, BTN_RECT.y,
+                                BTN_RECT.w, BTN_RECT.h)
+            # Flash breve al tocar
+            pressed = (now - self._btn_flash_t) < 0.15
+            fill = _lerp_color(btn_col, WHITE, 0.45) if pressed else btn_col
+            _draw_rounded_rect(panel_surf, fill, local, 14)
+            _render_text(panel_surf, fonts, btn_label,
+                         (local.centerx, local.centery),
+                         size="state", color=BG,
+                         anchor="center", bold=True)
 
         # ── Backend connection indicator ─────────────
         online  = snap.get("backend_online", False)
