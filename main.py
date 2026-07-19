@@ -27,7 +27,13 @@ BOTTLE_CONFIDENCE_THRESHOLD = 0.2
 
 MIN_BOTTLE_WEIGHT = 0.01
 
-BOTTLE_TIMEOUT = 10
+# Timeout de inactividad de la sesión: sin botellas ni toque de
+# "FINALIZAR" durante este tiempo, la sesión se cierra sola y se envía
+# lo acumulado (RVM.md §3b).
+SESSION_TIMEOUT = 30
+
+# Sin escanear el QR tras tocar "INICIAR SESIÓN" → volver al reposo
+QR_WAIT_TIMEOUT = 30
 VERIFY_DELAY = 1
 ERROR_DELAY = 3
 
@@ -40,6 +46,7 @@ LIQUID_WEIGHT_THRESHOLD = 0.1
 # --------------------------------------------------
 
 class State(Enum):
+    WELCOME         = auto()   # reposo: botón táctil "INICIAR SESIÓN"
     WAIT_FOR_QR     = auto()
     WAIT_FOR_BOTTLE = auto()
     MOVE_CONVEYOR   = auto()
@@ -158,9 +165,28 @@ def main():
     # State Machine
     # ---------------------------------------------
 
-    state           = State.WAIT_FOR_QR
+    state           = State.WELCOME
     state_start_time = time.time()
     current_user_id = None
+    session_bottles = 0
+
+    def end_session(reason, show_summary=True):
+        """Cierra la sesión de depósito: encola UN depósito con el total
+        acumulado (el timestamp queda fijado aquí, en el INSERT — los
+        reintentos del worker lo reutilizan y el backend deduplica)."""
+        nonlocal current_user_id, session_bottles
+        if current_user_id and session_bottles > 0:
+            backend.enqueue_deposit(current_user_id,
+                                    bottle_count=session_bottles)
+            print(f"🧾 Sesión cerrada ({reason}): "
+                  f"{session_bottles} botella(s) en un solo depósito")
+            if show_summary:
+                shared.set_state("SESSION_END")
+                time.sleep(2.0)      # mostrar el resumen brevemente
+        current_user_id = None
+        session_bottles = 0
+        shared.set_user(None)
+        shared.set_session_bottles(0)
 
     shared.set_state(state.name)
 
@@ -178,11 +204,33 @@ def main():
             shared.set_backend_status(backend.is_online(), backend.pending_count())
             CONVEYOR_TIMEOUT = 15
 
+            # Evento del botón táctil (si lo hay en este tick)
+            ui_event = shared.pop_ui_event()
+
+            # ==================================================
+            # WELCOME  (reposo — botón táctil INICIAR SESIÓN)
+            # ==================================================
+
+            if state == State.WELCOME:
+
+                if ui_event == "start_session":
+                    print("\n👆 INICIAR SESIÓN — esperando QR...")
+                    reader.clear_queue()
+                    state = State.WAIT_FOR_QR
+                    state_start_time = time.time()
+                    shared.set_state(state.name)
+
             # ==================================================
             # WAIT FOR QR
             # ==================================================
 
-            if state == State.WAIT_FOR_QR:
+            elif state == State.WAIT_FOR_QR:
+
+                if time.time() - state_start_time > QR_WAIT_TIMEOUT:
+                    print("⏰ Sin QR — volviendo al reposo")
+                    state = State.WELCOME
+                    shared.set_state(state.name)
+                    continue
 
                 try:
                     qr_code = reader.get_scanned_qr(timeout=0.1)
@@ -205,9 +253,11 @@ def main():
                 if result["offline"]:
                     print("⚠️ Sin conexión — modo degradado (UUID válido aceptado)")
 
-                print(f"✅ Usuario: {result['first_name']}")
+                print(f"✅ Usuario: {result['first_name']} — sesión abierta")
                 current_user_id = result["user_id"]
+                session_bottles = 0
                 shared.set_user(result["first_name"])
+                shared.set_session_bottles(0)
 
                 state = State.WAIT_FOR_BOTTLE
                 state_start_time = time.time()
@@ -220,6 +270,19 @@ def main():
             # ==================================================
 
             elif state == State.WAIT_FOR_BOTTLE:
+
+                # Botón táctil "FINALIZAR DEPÓSITO"
+                if ui_event == "finish_session":
+                    print("👆 FINALIZAR DEPÓSITO — cerrando sesión")
+                    reader.clear_queue()
+                    end_session("finalizada por el usuario")
+                    state = State.WELCOME
+                    state_start_time = time.time()
+                    shared.set_state(state.name)
+                    continue
+
+                # El QR no cumple ningún rol durante la sesión: descartar
+                reader.clear_queue()
 
                 weight_present = arduino.current_weight > MIN_BOTTLE_WEIGHT
 
@@ -248,11 +311,11 @@ def main():
                         shared.set_state(state.name)
                     continue
 
-                if time.time() - state_start_time > BOTTLE_TIMEOUT:
+                if time.time() - state_start_time > SESSION_TIMEOUT:
                     reader.clear_queue()
-                    print("⏰ Bottle timeout")
-                    shared.set_user(None)
-                    state = State.WAIT_FOR_QR
+                    print("⏰ Timeout de inactividad")
+                    end_session("inactividad")
+                    state = State.WELCOME
                     shared.set_state(state.name)
 
             # ==================================================
@@ -290,16 +353,17 @@ def main():
                     continue
 
                 if not bottle_detected:
-                    reader.clear_queue()
                     print("✅ Bottle successfully stored")
-                    backend.enqueue_deposit(current_user_id, bottle_count=1)
+                    session_bottles += 1
+                    shared.set_session_bottles(session_bottles)
                     shared.set_state("SUCCESS")
-                    time.sleep(1.5)          # show SUCCESS briefly
-                    current_user_id = None
-                    shared.set_user(None)
-                    state = State.WAIT_FOR_QR
+                    time.sleep(1.0)          # show SUCCESS briefly
+                    # La sesión sigue: mismo usuario, esperando otra botella
+                    state = State.WAIT_FOR_BOTTLE
+                    state_start_time = time.time()
                     shared.set_state(state.name)
-                    print("\nWaiting for next QR...\n")
+                    print(f"👀 Sesión activa: {session_bottles} botella(s) "
+                          "— otra botella, o FINALIZAR en pantalla...")
 
                 else:
                     print("❌ ISSUE: bottle stuck")
@@ -322,12 +386,12 @@ def main():
                 ) or (time.time() - state_start_time > REJECT_DELAY):
                     arduino.last_event = None
                     reader.clear_queue()
-                    current_user_id = None
-                    shared.set_user(None)
-                    state = State.WAIT_FOR_QR
+                    # La botella rechazada volvió al usuario; la sesión y lo
+                    # ya acumulado siguen vigentes
+                    state = State.WAIT_FOR_BOTTLE
                     state_start_time = time.time()
                     shared.set_state(state.name)
-                    print("\n🔄 Rejection complete — waiting for next QR...\n")
+                    print("\n🔄 Rechazo completo — la sesión continúa\n")
 
             # ==================================================
             # ERROR
@@ -336,9 +400,10 @@ def main():
             elif state == State.ERROR:
 
                 if time.time() - state_start_time > ERROR_DELAY:
-                    current_user_id = None
-                    shared.set_user(None)
-                    state = State.WAIT_FOR_QR
+                    # Las botellas ya almacenadas cuentan aunque la última
+                    # quedara atascada: cerrar la sesión enviando el total
+                    end_session("error de la máquina", show_summary=False)
+                    state = State.WELCOME
                     shared.set_state(state.name)
                     print("\nReturning to idle...\n")
 
@@ -349,6 +414,13 @@ def main():
 
     finally:
         print("🧹 Cleaning up...")
+
+        # No perder la sesión en curso: queda encolada en SQLite y se
+        # enviará en el próximo arranque si el worker no alcanza ahora
+        try:
+            end_session("apagado del sistema", show_summary=False)
+        except Exception:
+            pass
 
         stop_weight_thread.set()
         weight_thread.join(timeout=2)
