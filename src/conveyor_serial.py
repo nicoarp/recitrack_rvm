@@ -3,7 +3,7 @@
 import time
 import serial
 import collections
-from statistics import mean
+from statistics import mean, median
 from serial.tools import list_ports
 
 
@@ -40,6 +40,16 @@ class ArduinoSerial:
 
     SEGMENT_SAMPLES = 6          # stable samples required
     STABLE_STD_MAX = 0.003       # max spread within stable region
+
+    # Zero-offset measurement (startup software zero)
+    # NOTE: the firmware does NOT tare in hardware (no `t` command, no boot
+    # tare). Its hardcoded ZERO_OFFSET leaves a fixed ~0.4 kg residual at rest,
+    # so the legitimate software offset is ~0.4 kg, not ~0. ZERO_MAX_OFFSET only
+    # rejects absurd readings (e.g. a bottle left on the scale at startup).
+    ZERO_SETTLE_DISCARD = 5      # raw samples to drop at startup (settling)
+    ZERO_SAMPLES = 15            # raw samples to average for the zero
+    ZERO_MAX_OFFSET = 1.0        # kg; above this it's not an empty scale
+    ZERO_READ_TIMEOUT = 2.0      # s; cap for collecting the batch
 
     def __init__(self, baudrate=115200, timeout=0.2, verbose=VERBOSE_EVENTS):
         self.baudrate = baudrate
@@ -202,6 +212,9 @@ class ArduinoSerial:
         self.send_command("m-300")
 
     def send_tare(self):
+        # NOTE: the current firmware does NOT implement `t` (it replies
+        # "Unknown command"). This is a no-op against the flashed sketch; the
+        # zero is set entirely in software via measure_zero_offset().
         self._log("🎯 Sending Tare (Zero) command...", self.VERBOSE_INFO)
         self.send_command("t")
 
@@ -209,7 +222,21 @@ class ArduinoSerial:
         self.weight_offset = offset_kg
         self._log(f"⚙️ Software offset set to: {offset_kg:.3f} kg", self.VERBOSE_INFO)
 
-    def _parse_weight_line(self, line):
+    def reset_detector(self):
+        """Clear all detector state so the next deposit starts from a clean
+        reference. The event detector tracks relative transitions against
+        _stable_level, which persists across deposits; without this reset any
+        residual offset from a previous cycle becomes the new 'zero'."""
+        self.weight_buffer.clear()
+        self.raw_weight_buffer.clear()
+        self._stable_level = None
+        self._last_event_time = 0.0
+        self.last_event = None
+        self._log("🧼 Detector state reset", self.VERBOSE_INFO)
+
+    def _parse_raw_line(self, line):
+        """Parse a single weight line into its RAW value (kg), without applying
+        the software offset. Returns None for malformed or out-of-range lines."""
         if not line or "kg" not in line:
             return None
 
@@ -223,14 +250,72 @@ class ArduinoSerial:
             if raw_weight < 0 or raw_weight > self.MAX_REASONABLE_RAW:
                 return None
 
-            corrected_weight = raw_weight - self.weight_offset
-            if corrected_weight < 0:
-                corrected_weight = 0.0
-
-            return corrected_weight
+            return raw_weight
 
         except (ValueError, IndexError):
             return None
+
+    def _parse_weight_line(self, line):
+        raw_weight = self._parse_raw_line(line)
+        if raw_weight is None:
+            return None
+
+        corrected_weight = raw_weight - self.weight_offset
+        if corrected_weight < 0:
+            corrected_weight = 0.0
+
+        return corrected_weight
+
+    def measure_zero_offset(self):
+        """Return a robust zero offset by averaging stable RAW samples.
+
+        Reads raw lines directly (no offset subtraction, no buffer/detector
+        side effects) so it can run safely at startup. The scale must be EMPTY.
+        The firmware does not tare in hardware, so the resting raw value (~0.4
+        kg for this cell) IS the legitimate offset. Returns 0.0 only if the
+        batch never stabilises or exceeds ZERO_MAX_OFFSET (absurd reading)."""
+        # 1. Drop the first few raw samples to let the HX711 settle.
+        discarded = 0
+        t0 = time.time()
+        while discarded < self.ZERO_SETTLE_DISCARD and (time.time() - t0) < self.ZERO_READ_TIMEOUT:
+            for line in self.read_available_lines():
+                if self._parse_raw_line(line) is not None:
+                    discarded += 1
+            time.sleep(0.01)
+
+        # 2. Collect ZERO_SAMPLES valid raw samples within the timeout.
+        samples = []
+        t0 = time.time()
+        while len(samples) < self.ZERO_SAMPLES and (time.time() - t0) < self.ZERO_READ_TIMEOUT:
+            for line in self.read_available_lines():
+                raw = self._parse_raw_line(line)
+                if raw is not None:
+                    samples.append(raw)
+            time.sleep(0.01)
+
+        # 3. Reject if too few samples or the batch is not stable.
+        if len(samples) < 2 or not self._segment_is_stable(samples):
+            self._log(
+                f"⚠️ Zero offset unstable ({len(samples)} samples) — using 0.0",
+                self.VERBOSE_INFO,
+            )
+            return 0.0
+
+        # 4. Median is robust to spikes.
+        offset = median(samples)
+
+        # 5. An offset above ZERO_MAX_OFFSET means the scale was not empty.
+        if offset > self.ZERO_MAX_OFFSET:
+            self._log(
+                f"⚠️ Zero offset too high ({offset:.4f} kg > "
+                f"{self.ZERO_MAX_OFFSET:.3f}) — scale not empty? using 0.0",
+                self.VERBOSE_INFO,
+            )
+            return 0.0
+
+        self._log(f"🎯 Zero offset measured: {offset:.4f} kg "
+                  f"({len(samples)} samples)", self.VERBOSE_INFO)
+        return offset
 
     def _smooth_weight(self, corrected_weight):
         self.raw_weight_buffer.append(corrected_weight)

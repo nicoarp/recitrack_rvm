@@ -328,7 +328,9 @@ if __name__ == "__main__":
     from src import config
 
     client = BackendClient(config.BACKEND_URL, config.RVM_ID,
-                           db_path=config.DEPOSITS_DB)
+                           db_path=config.DEPOSITS_DB,
+                           request_timeout=(config.HTTP_CONNECT_TIMEOUT,
+                                            config.HTTP_READ_TIMEOUT))
     client.start()
 
     print("\n--- validate_user: formato inválido ---")

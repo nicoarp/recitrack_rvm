@@ -106,15 +106,16 @@ def main():
     # Arduino
     # ---------------------------------------------
 
-    arduino = ArduinoSerial(verbose=ArduinoSerial.VERBOSE_EVENTS)
+    arduino = ArduinoSerial(verbose=ArduinoSerial.VERBOSE_INFO)  # TODO: volver a VERBOSE_EVENTS tras validar
     arduino.connect()
-    arduino.send_tare()
-    time.sleep(1.5)
 
-    arduino.weight_offset = arduino.get_weight() or 0.0
+    # El firmware no implementa tara por serial ni en boot; el cero lo fija
+    # el offset de software a partir del reposo medido. La balanza debe estar
+    # vacía en este punto.
+    arduino.weight_offset = arduino.measure_zero_offset()
     print(f"\n⚖️  Weight offset: {arduino.weight_offset:.4f} kg\n")
 
-    arduino.last_event = None
+    arduino.reset_detector()   # arrancar con buffers limpios
 
     # ---------------------------------------------
     # QR Reader
@@ -132,6 +133,7 @@ def main():
         config.BACKEND_URL,
         config.RVM_ID,
         db_path=config.DEPOSITS_DB,
+        request_timeout=(config.HTTP_CONNECT_TIMEOUT, config.HTTP_READ_TIMEOUT),
     )
     backend.start()
 
@@ -251,6 +253,7 @@ def main():
                 if time.time() - state_start_time > BOTTLE_TIMEOUT:
                     reader.clear_queue()
                     print("⏰ Bottle timeout")
+                    arduino.reset_detector()
                     shared.set_user(None)
                     state = State.WAIT_FOR_QR
                     shared.set_state(state.name)
@@ -292,6 +295,7 @@ def main():
                 if not bottle_detected:
                     reader.clear_queue()
                     print("✅ Bottle successfully stored")
+                    arduino.reset_detector()
                     backend.enqueue_deposit(current_user_id, bottle_count=1)
                     shared.set_state("SUCCESS")
                     time.sleep(1.5)          # show SUCCESS briefly
@@ -320,7 +324,7 @@ def main():
                     event is not None and
                     event["event"] == "bottle_removed"
                 ) or (time.time() - state_start_time > REJECT_DELAY):
-                    arduino.last_event = None
+                    arduino.reset_detector()
                     reader.clear_queue()
                     current_user_id = None
                     shared.set_user(None)
@@ -336,6 +340,7 @@ def main():
             elif state == State.ERROR:
 
                 if time.time() - state_start_time > ERROR_DELAY:
+                    arduino.reset_detector()
                     current_user_id = None
                     shared.set_user(None)
                     state = State.WAIT_FOR_QR

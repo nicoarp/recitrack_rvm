@@ -32,5 +32,10 @@ RVM_ID = _env.get("RVM_ID", "")
 # Ruta de la base SQLite con la cola local de depósitos
 DEPOSITS_DB = _env.get("DEPOSITS_DB", "data/deposits.db")
 
+# Timeouts HTTP (connect, read) en segundos. Defaults pensados para
+# backend en internet (Railway): TLS + latencia + posible cold start.
+HTTP_CONNECT_TIMEOUT = float(_env.get("HTTP_CONNECT_TIMEOUT", "5"))
+HTTP_READ_TIMEOUT = float(_env.get("HTTP_READ_TIMEOUT", "10"))
+
 if not RVM_ID:
     print("⚠️  RVM_ID no configurado en .env — los depósitos al backend fallarán (400).")
